@@ -65,6 +65,11 @@ SIGNAL_CLI_ACTIVATED_TARGET=""
 SIGNAL_CLI_RESTORE_ABSENT_LINK="false"
 SIGNAL_CLI_SERVICE_WAS_ACTIVE="false"
 SIGNAL_CLI_SERVICE_STATE_MUTATED="false"
+SIGNAL_CLI_ENABLE_ATTEMPTED="false"
+SIGNAL_CLI_RUNTIME_BACKUP_DIR=""
+SIGNAL_CLI_RUNTIME_FILES=()
+SIGNAL_CLI_RECOVERY_STARTED="false"
+SIGNAL_CLI_TRANSACTION_PID="$BASHPID"
 SIGNAL_CLI_TEMP_LINK=""
 SIGNAL_CLI_TRANSACTION_COMMITTED="false"
 SSH_HARDENING_TRANSACTION_ACTIVE="false"
@@ -219,9 +224,8 @@ on_error() {
   fi
   local line_no=${BASH_LINENO[0]:-unknown}
   warn "Installer failed during stage '$CURRENT_STAGE' with exit code $exit_code near line $line_no."
-  if ! is_dry_run && command -v journalctl >/dev/null 2>&1; then
-    warn "Recent signal-cli service logs, if available:"
-    journalctl -u signal-cli -n 40 --no-pager 2>/dev/null || true
+  if ! is_dry_run; then
+    warn "Inspect service logs privately with journalctl -u signal-cli --no-pager. Logs may contain sensitive data."
   fi
   exit "$exit_code"
 }
@@ -373,6 +377,17 @@ signal_cli_staging_dir_is_valid() {
 cleanup() {
   trap - ERR
 
+  if [[ -n "$SIGNAL_CLI_RUNTIME_BACKUP_DIR" ]]; then
+    if ! is_true "$SIGNAL_CLI_TRANSACTION_COMMITTED" && ! is_true "$SIGNAL_CLI_RECOVERY_STARTED"; then
+      restore_previous_signal_cli_state || true
+    fi
+    if is_true "$SIGNAL_CLI_TRANSACTION_COMMITTED" || [[ ${#SIGNAL_CLI_RUNTIME_FILES[@]} -eq 0 ]]; then
+      rm -rf -- "$SIGNAL_CLI_RUNTIME_BACKUP_DIR" || warn "Could not remove runtime backup: $SIGNAL_CLI_RUNTIME_BACKUP_DIR"
+    else
+      warn "Runtime recovery incomplete. Private backups remain at $SIGNAL_CLI_RUNTIME_BACKUP_DIR."
+    fi
+  fi
+
   if is_true "$SSH_HARDENING_TRANSACTION_ACTIVE"; then
     restore_ssh_hardening_transaction || true
   elif [[ -n "$SSH_HARDENING_BACKUP_DIR" ]]; then
@@ -505,14 +520,74 @@ restore_replaced_signal_cli_install() {
   clear_signal_cli_replacement_state
 }
 
+restore_runtime_file() {
+  local target="$1" backup="$SIGNAL_CLI_RUNTIME_BACKUP_DIR/${1##*/}" temp
+
+  [[ ! -L "$target" && (! -e "$target" || -f "$target") ]] || return 1
+  if [[ -f "$backup.absent" && ! -L "$backup.absent" ]]; then
+    rm -f -- "$target"
+    return $?
+  fi
+
+  [[ -f "$backup" && ! -L "$backup" ]] || return 1
+  temp="$(mktemp "$(dirname "$target")/.signal-cli-restore.XXXXXX")" || return 1
+  if ! cp -p "$backup" "$temp" || ! mv -f "$temp" "$target"; then
+    rm -f -- "$temp" || true
+    return 1
+  fi
+}
+
+restore_runtime_files() {
+  local target failed=false reload=false
+  [[ -d "$SIGNAL_CLI_RUNTIME_BACKUP_DIR" && ! -L "$SIGNAL_CLI_RUNTIME_BACKUP_DIR" ]] || return 1
+
+  for target in "${SIGNAL_CLI_RUNTIME_FILES[@]}"; do
+    if ! restore_runtime_file "$target"; then
+      warn "Cannot restore runtime file: $target"
+      failed=true
+    fi
+    if [[ "$target" == "$SERVICE_FILE" ]]; then
+      reload=true
+    fi
+  done
+  if is_true "$reload" && ! maybe_systemctl daemon-reload; then
+    warn "Could not reload systemd after restoring the service definition."
+    failed=true
+  fi
+  is_true "$failed" && return 1
+  SIGNAL_CLI_RUNTIME_FILES=()
+}
+
 restore_previous_signal_cli_state() {
   is_true "$SIGNAL_CLI_TRANSACTION_COMMITTED" && return 0
+  # ERR traps are inherited by pipelines. Only the owning shell may roll back.
+  [[ "$BASHPID" == "$SIGNAL_CLI_TRANSACTION_PID" ]] || return 0
+  SIGNAL_CLI_RECOVERY_STARTED="true"
 
   local current_link_target current_target restore_failed=false
 
   if is_true "$SSH_HARDENING_TRANSACTION_ACTIVE"; then
     warn "Failure occurred after replacing the SSH hardening policy; restoring its previous state."
     if ! restore_ssh_hardening_transaction; then
+      restore_failed=true
+    fi
+  fi
+
+  # Stop a newly started service while its unit and executable still exist.
+  if [[ -n "$SIGNAL_CLI_RUNTIME_BACKUP_DIR" ]] && is_true "$SIGNAL_CLI_SERVICE_STATE_MUTATED" &&
+    ! is_true "$SIGNAL_CLI_SERVICE_WAS_ACTIVE"; then
+    if maybe_systemctl stop signal-cli; then
+      SIGNAL_CLI_SERVICE_STATE_MUTATED="false"
+    else
+      warn "Could not stop the newly started service."
+      restore_failed=true
+    fi
+  fi
+  if is_true "$SIGNAL_CLI_ENABLE_ATTEMPTED"; then
+    if maybe_systemctl disable signal-cli.service; then
+      SIGNAL_CLI_ENABLE_ATTEMPTED="false"
+    else
+      warn "Could not undo signal-cli service enablement."
       restore_failed=true
     fi
   fi
@@ -558,6 +633,10 @@ restore_previous_signal_cli_state() {
     else
       SIGNAL_CLI_RESTORE_ABSENT_LINK="false"
     fi
+  fi
+
+  if [[ ${#SIGNAL_CLI_RUNTIME_FILES[@]} -gt 0 ]] && ! restore_runtime_files; then
+    restore_failed=true
   fi
 
   if is_true "$SIGNAL_CLI_SERVICE_STATE_MUTATED"; then
@@ -617,6 +696,10 @@ run_cmd() {
 
 maybe_systemctl() {
   if is_true "$TEST_MODE"; then
+    if [[ "${1:-}" == is-enabled ]]; then
+      printf 'disabled\n'
+      return 1
+    fi
     if [[ "${1:-}" == is-active ]]; then
       printf 'inactive\n'
       return 3
@@ -734,21 +817,27 @@ ask_yes_no() {
   done
 }
 
+require_option_value() {
+  if [[ $# -lt 2 || "$2" == --* || "$2" == -h ]]; then
+    die "$1 requires a value"
+  fi
+}
+
 parse_args() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --account)
-        [[ $# -ge 2 ]] || die "--account requires a value"
+        require_option_value "$@"
         SIGNAL_ACCOUNT="$2"
         shift 2
         ;;
       --device-name)
-        [[ $# -ge 2 ]] || die "--device-name requires a value"
+        require_option_value "$@"
         DEVICE_NAME="$2"
         shift 2
         ;;
       --bind)
-        [[ $# -ge 2 ]] || die "--bind requires a value"
+        require_option_value "$@"
         HTTP_BIND="$2"
         shift 2
         ;;
@@ -757,7 +846,7 @@ parse_args() {
         shift
         ;;
       --install-mode)
-        [[ $# -ge 2 ]] || die "--install-mode requires auto, native, or jvm"
+        require_option_value "$@"
         INSTALL_MODE="$2"
         shift 2
         ;;
@@ -770,27 +859,27 @@ parse_args() {
         shift
         ;;
       --version | --signal-cli-version)
-        [[ $# -ge 2 ]] || die "$1 requires a value"
+        require_option_value "$@"
         VERSION="$2"
         shift 2
         ;;
       --artifact-file)
-        [[ $# -ge 2 ]] || die "--artifact-file requires a value"
+        require_option_value "$@"
         ARTIFACT_FILE="$2"
         shift 2
         ;;
       --verify)
-        [[ $# -ge 2 ]] || die "--verify requires auto, sha256, or none"
+        require_option_value "$@"
         VERIFY_MODE="$2"
         shift 2
         ;;
       --sha256)
-        [[ $# -ge 2 ]] || die "--sha256 requires a value"
+        require_option_value "$@"
         EXPECTED_SHA256="$2"
         shift 2
         ;;
       --checksum-url)
-        [[ $# -ge 2 ]] || die "--checksum-url requires a value"
+        require_option_value "$@"
         CHECKSUM_URL="$2"
         shift 2
         ;;
@@ -1089,6 +1178,23 @@ validate_device_name() {
   [[ ! "$DEVICE_NAME" =~ [[:cntrl:]] ]] || die "Device name cannot contain control characters."
 }
 
+validate_verification_requirements() {
+  case "$VERIFY_MODE" in
+    none)
+      is_true "$ALLOW_UNVERIFIED_DOWNLOAD" || die "--verify none requires --allow-unverified-download."
+      ;;
+    sha256)
+      [[ -n "$EXPECTED_SHA256" || -n "$CHECKSUM_URL" ]] || die "--verify sha256 requires --sha256 or --checksum-url."
+      ;;
+    auto)
+      if [[ -z "$EXPECTED_SHA256" && -z "$CHECKSUM_URL" ]] && ! is_true "$ALLOW_UNVERIFIED_DOWNLOAD" && ! is_dry_run; then
+        die "No release artifact verification material provided. Pass --sha256, --checksum-url, or explicitly use --verify none --allow-unverified-download."
+      fi
+      ;;
+    *) die "Invalid --verify mode: $VERIFY_MODE" ;;
+  esac
+}
+
 validate_common_release_inputs() {
   if [[ ! "$INSTALL_MODE" =~ ^(auto|native|jvm)$ ]]; then
     die "Invalid install mode: $INSTALL_MODE"
@@ -1098,9 +1204,7 @@ validate_common_release_inputs() {
     [[ "$VERSION" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ && "$VERSION" != *..* ]] || die "Invalid --version. Refusing path separators or traversal."
   fi
 
-  if [[ ! "$VERIFY_MODE" =~ ^(auto|sha256|none)$ ]]; then
-    die "Invalid --verify mode: $VERIFY_MODE"
-  fi
+  validate_verification_requirements
 
   if [[ -n "$EXPECTED_SHA256" && ! "$EXPECTED_SHA256" =~ ^[A-Fa-f0-9]{64}$ ]]; then
     die "Invalid --sha256. Expected a 64-character hexadecimal SHA256 digest."
@@ -1121,6 +1225,8 @@ validate_common_release_inputs() {
 }
 
 validate_inputs() {
+  validate_common_release_inputs
+
   if [[ -z "$DEVICE_NAME" ]]; then
     DEVICE_NAME="$(hostname -s 2>/dev/null || hostname)-signal-cli"
   fi
@@ -1140,8 +1246,6 @@ validate_inputs() {
   if [[ -n "$SIGNAL_ACCOUNT" && ! "$SIGNAL_ACCOUNT" =~ ^\+[1-9][0-9]{6,14}$ ]]; then
     die "Invalid --account. Use international E.164 format, for example +31612345678."
   fi
-
-  validate_common_release_inputs
 
   if [[ "$SSH_HARDENING" == "ask" ]]; then
     if is_dry_run; then
@@ -1436,49 +1540,26 @@ verify_signal_cli_artifact() {
   set_stage "artifact verification"
   local checksum_file expected
 
+  validate_verification_requirements
   if is_dry_run; then
     printf '[dry-run] verify %s with mode %s\n' "$SIGNAL_CLI_ASSET" "$VERIFY_MODE"
     return 0
   fi
 
-  case "$VERIFY_MODE" in
-    sha256)
-      if [[ -n "$EXPECTED_SHA256" ]]; then
-        verify_sha256 "$SIGNAL_CLI_ARTIFACT" "$EXPECTED_SHA256"
-        return 0
-      fi
-      if [[ -n "$CHECKSUM_URL" ]]; then
-        checksum_file="$SIGNAL_CLI_TMPDIR/checksums.txt"
-        download_checksum_file "$checksum_file"
-        expected="$(expected_sha256_from_checksum_file "$checksum_file" "$SIGNAL_CLI_ASSET")"
-        [[ -n "$expected" ]] || die "No checksum entry for $SIGNAL_CLI_ASSET in $CHECKSUM_URL."
-        validate_checksum_file_digest "$expected"
-        verify_sha256 "$SIGNAL_CLI_ARTIFACT" "$expected"
-        return 0
-      fi
-      die "--verify sha256 requires --sha256 or --checksum-url."
-      ;;
-    auto)
-      if [[ -n "$EXPECTED_SHA256" ]]; then
-        verify_sha256 "$SIGNAL_CLI_ARTIFACT" "$EXPECTED_SHA256"
-      elif [[ -n "$CHECKSUM_URL" ]]; then
-        checksum_file="$SIGNAL_CLI_TMPDIR/checksums.txt"
-        download_checksum_file "$checksum_file"
-        expected="$(expected_sha256_from_checksum_file "$checksum_file" "$SIGNAL_CLI_ASSET")"
-        [[ -n "$expected" ]] || die "No checksum entry for $SIGNAL_CLI_ASSET in $CHECKSUM_URL."
-        validate_checksum_file_digest "$expected"
-        verify_sha256 "$SIGNAL_CLI_ARTIFACT" "$expected"
-      elif is_true "$ALLOW_UNVERIFIED_DOWNLOAD"; then
-        warn "No checksum material provided. Continuing because --allow-unverified-download was set."
-      else
-        die "No release artifact verification material provided. Pass --sha256, --checksum-url, or explicitly use --verify none --allow-unverified-download."
-      fi
-      ;;
-    none)
-      is_true "$ALLOW_UNVERIFIED_DOWNLOAD" || die "--verify none requires --allow-unverified-download."
-      warn "Release artifact verification disabled by explicit user request."
-      ;;
-  esac
+  if [[ "$VERIFY_MODE" == none ]]; then
+    warn "Release artifact verification disabled by explicit user request."
+  elif [[ -n "$EXPECTED_SHA256" ]]; then
+    verify_sha256 "$SIGNAL_CLI_ARTIFACT" "$EXPECTED_SHA256"
+  elif [[ -n "$CHECKSUM_URL" ]]; then
+    checksum_file="$SIGNAL_CLI_TMPDIR/checksums.txt"
+    download_checksum_file "$checksum_file"
+    expected="$(expected_sha256_from_checksum_file "$checksum_file" "$SIGNAL_CLI_ASSET")"
+    [[ -n "$expected" ]] || die "No checksum entry for $SIGNAL_CLI_ASSET in $CHECKSUM_URL."
+    validate_checksum_file_digest "$expected"
+    verify_sha256 "$SIGNAL_CLI_ARTIFACT" "$expected"
+  else
+    warn "No checksum material provided. Continuing because --allow-unverified-download was set."
+  fi
 }
 
 switch_signal_cli_symlink() {
@@ -1872,7 +1953,7 @@ create_service_user() {
 
 detected_ssh_ports() {
   if command -v sshd >/dev/null 2>&1; then
-    sshd -T 2>/dev/null | awk '$1 == "port" {print $2}' | sort -u
+    sshd -T 2>/dev/null | awk 'tolower($1) == "port" {print $2}' | sort -u
   else
     return 1
   fi
@@ -2110,6 +2191,22 @@ commit_ssh_hardening_transaction() {
   return 0
 }
 
+validate_effective_ssh_authentication() {
+  local effective
+  # Earlier drop-ins can take precedence even when sshd -t succeeds.
+  effective="$(sshd -T)" || return 1
+  awk '
+    tolower($1) == "passwordauthentication" { password = $2 }
+    tolower($1) == "kbdinteractiveauthentication" { interactive = $2 }
+    tolower($1) == "pubkeyauthentication" { pubkey = $2 }
+    tolower($1) == "permitrootlogin" { root = $2 }
+    END {
+      exit !(password == "no" && interactive == "no" && pubkey == "yes" &&
+        (root == "no" || root == "without-password" || root == "prohibit-password" || root == "forced-commands-only"))
+    }
+  ' <<<"$effective"
+}
+
 configure_ssh_hardening() {
   local write_exit
 
@@ -2117,8 +2214,7 @@ configure_ssh_hardening() {
   set_stage "ssh hardening"
 
   if ! command -v sshd >/dev/null 2>&1; then
-    warn "sshd not found; skipping SSH hardening."
-    return 0
+    die "SSH hardening requested but sshd was not found."
   fi
 
   log "Applying SSH hardening."
@@ -2146,6 +2242,10 @@ configure_ssh_hardening() {
       die "SSH config test failed and the previous SSH hardening file could not be restored."
     fi
     die "SSH config test failed. Restored the previous SSH hardening file state."
+  fi
+
+  if ! is_dry_run && ! is_true "$TEST_MODE" && ! validate_effective_ssh_authentication; then
+    die "Could not verify the effective SSH authentication policy. Check sshd -T and earlier drop-ins. SSH will not be reloaded."
   fi
 
   if ! is_dry_run; then
@@ -2225,10 +2325,31 @@ SIGNAL_CLI_HTTP_BIND="$HTTP_BIND"
 EOF
 }
 
+write_runtime_file() {
+  local target="$1" backup
+  if ! is_dry_run; then
+    [[ ! -L "$target" && (! -e "$target" || -f "$target") ]] ||
+      die "Refusing to back up an unsafe runtime file: $target"
+    if [[ -z "$SIGNAL_CLI_RUNTIME_BACKUP_DIR" ]]; then
+      SIGNAL_CLI_RUNTIME_BACKUP_DIR="$(mktemp -d)"
+      chmod 0700 "$SIGNAL_CLI_RUNTIME_BACKUP_DIR"
+    fi
+    backup="$SIGNAL_CLI_RUNTIME_BACKUP_DIR/${target##*/}"
+    if [[ -f "$target" ]]; then
+      cp -p "$target" "$backup"
+    else
+      : >"$backup.absent"
+    fi
+    # Arm before the atomic rename so interruption cannot skip recovery.
+    SIGNAL_CLI_RUNTIME_FILES+=("$target")
+  fi
+  write_rendered_file "$@"
+}
+
 write_runtime_config() {
   set_stage "runtime config"
   log "Writing signal-cli runtime config."
-  write_rendered_file "$CONFIG_FILE" 0640 root "$SERVICE_GROUP" render_runtime_config
+  write_runtime_file "$CONFIG_FILE" 0640 root "$SERVICE_GROUP" render_runtime_config
 }
 
 render_wrapper() {
@@ -2381,20 +2502,36 @@ write_systemd_service() {
   set_stage "systemd service"
   log "Writing systemd service."
 
-  write_rendered_file "$WRAPPER_FILE" 0755 root root render_wrapper
+  write_runtime_file "$WRAPPER_FILE" 0755 root root render_wrapper
 
-  write_rendered_file "$SERVICE_FILE" 0644 root root render_systemd_service
+  write_runtime_file "$SERVICE_FILE" 0644 root root render_systemd_service
 
   run_cmd maybe_systemctl daemon-reload
   SIGNAL_CLI_SERVICE_STATE_MUTATED="true"
-  run_cmd maybe_systemctl enable --now signal-cli.service
   if is_true "$SIGNAL_CLI_SERVICE_WAS_ACTIVE" && ! is_true "$RUN_LINK"; then
     run_cmd maybe_systemctl restart signal-cli.service
+  else
+    run_cmd maybe_systemctl start signal-cli.service
   fi
 }
 
+enable_healthy_service() {
+  local state
+  set_stage "service enablement"
+  state="$(maybe_systemctl is-enabled signal-cli.service)" || true
+  case "$state" in
+    enabled) return 0 ;;
+    disabled | enabled-runtime)
+      # A signal or partial failure during enable must undo new boot links.
+      SIGNAL_CLI_ENABLE_ATTEMPTED="true"
+      maybe_systemctl enable signal-cli.service
+      ;;
+    *) die "Cannot determine persistent signal-cli service enablement safely." ;;
+  esac
+}
+
 health_check() {
-  local attempt health_bind="$HTTP_BIND"
+  local attempt http_status health_bind="$HTTP_BIND"
 
   set_stage "health check"
   log "Checking signal-cli daemon health."
@@ -2407,7 +2544,7 @@ health_check() {
   esac
 
   if is_dry_run; then
-    printf '[dry-run] curl -fsS http://%s/api/v1/check\n' "$health_bind"
+    printf '[dry-run] require HTTP 200 from http://%s/api/v1/check and an active service\n' "$health_bind"
     return 0
   fi
 
@@ -2422,10 +2559,12 @@ health_check() {
   [[ "$HEALTH_CHECK_REQUEST_TIMEOUT_SECONDS" =~ ^[1-9][0-9]*$ ]] || die "HEALTH_CHECK_REQUEST_TIMEOUT_SECONDS must be a positive integer."
 
   for ((attempt = 1; attempt <= HEALTH_CHECK_MAX_ATTEMPTS; attempt++)); do
-    if curl --globoff --noproxy '*' -fsS \
+    if http_status="$(curl -q --globoff --noproxy '*' -fsS \
       --connect-timeout "$HEALTH_CHECK_CONNECT_TIMEOUT_SECONDS" \
       --max-time "$HEALTH_CHECK_REQUEST_TIMEOUT_SECONDS" \
-      "http://${health_bind}/api/v1/check" >/dev/null; then
+      --output /dev/null --write-out '%{http_code}' \
+      "http://${health_bind}/api/v1/check")" &&
+      [[ "$http_status" == 200 ]] && maybe_systemctl is-active --quiet signal-cli.service; then
       printf '[+] JSON-RPC daemon is reachable at http://%s/api/v1/check\n' "$health_bind"
       return 0
     fi
@@ -2434,8 +2573,7 @@ health_check() {
     fi
   done
 
-  warn "Health check failed after $HEALTH_CHECK_MAX_ATTEMPTS attempts. Recent logs:"
-  journalctl -u signal-cli -n 80 --no-pager || true
+  warn "Health check failed after $HEALTH_CHECK_MAX_ATTEMPTS attempts. Expected HTTP 200 and an active signal-cli service."
   return 1
 }
 
@@ -2520,6 +2658,7 @@ EOF
 }
 
 main() {
+  SIGNAL_CLI_TRANSACTION_PID="$BASHPID"
   trap on_lifecycle_error ERR
   trap 'on_lifecycle_signal HUP' HUP
   trap 'on_lifecycle_signal INT' INT
@@ -2563,9 +2702,9 @@ main() {
   fi
   capture_signal_cli_service_state
 
-  install_base_packages
   download_signal_cli_artifact
   verify_signal_cli_artifact
+  install_base_packages
   install_signal_cli_from_artifact
   create_service_user
   write_runtime_config
@@ -2578,6 +2717,7 @@ main() {
   run_initial_receive
   write_systemd_service
   health_check
+  enable_healthy_service
   commit_signal_cli_transaction
   print_summary
 }

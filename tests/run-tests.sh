@@ -270,6 +270,59 @@ expect_success "bind accepts private IPv4 with opt-in" "$INSTALLER" --dry-run --
 expect_success "bind accepts hostname with opt-in" "$INSTALLER" --dry-run --allow-public-bind --bind signal.internal:8080 --version 0.14.5
 expect_success "bind accepts IPv6 localhost" "$INSTALLER" --dry-run --bind '[::1]:8080' --version 0.14.5
 expect_failure "device name rejects newline" "$INSTALLER" --dry-run --device-name $'bad\nname' --version 0.14.5
+expect_success "missing option values cannot swallow the dry-run flag" bash -c '
+  set -Eeuo pipefail
+  cd "$1"
+  source ./install.sh
+  for option in --device-name --account --bind --install-mode --version --signal-cli-version --artifact-file --verify --sha256 --checksum-url; do
+    if (parse_args "$option" --dry-run) 2>/dev/null; then
+      exit 1
+    fi
+  done
+  source scripts/rollback-signal-cli.sh
+  if (parse_rollback_args --to-version --dry-run) 2>/dev/null; then
+    exit 1
+  fi
+  parse_args --device-name "My test device" --dry-run
+  test "$DEVICE_NAME" = "My test device"
+  is_dry_run
+' bash "$ROOT_DIR"
+
+expect_success "install and upgrade reject missing verification before any package or network work" bash -c '
+  set -Eeuo pipefail
+  cd "$1"
+  root="$(mktemp -d)"
+  export INSTALL_ROOT="$root" TEST_MODE=true TEST_UNAME_M=x86_64
+  source scripts/upgrade-signal-cli.sh
+  install_bootstrap_packages() { : >"$root/touched"; }
+  install_base_packages() { : >"$root/touched"; }
+  download_signal_cli_artifact() { : >"$root/touched"; }
+  preflight_checks() { : >"$root/touched"; }
+  for entry in main main_upgrade; do
+    for mode in auto sha256 none; do
+      if ("$entry" --verify "$mode" --version 0.0.0 --no-ssh-hardening) >"$root/output" 2>&1; then
+        exit 1
+      fi
+      grep -Eq "requires --|No release artifact verification material" "$root/output"
+      test ! -e "$root/touched"
+    done
+  done
+' bash "$ROOT_DIR"
+
+expect_success "a bad artifact digest prevents base package changes and requested apt upgrade" bash -c '
+  set -Eeuo pipefail
+  cd "$1"
+  root="$(mktemp -d)"
+  export INSTALL_ROOT="$root" TEST_MODE=true TEST_UNAME_M=x86_64
+  source ./install.sh
+  install_base_packages() { : >"$root/touched"; }
+  if (main --apt-upgrade --no-ssh-hardening --version 0.0.0 --artifact-file "$2" --sha256 "$(printf "%064d" 0)") >"$root/output" 2>&1; then
+    exit 1
+  fi
+  grep -Fq "SHA256 verification failed" "$root/output"
+  test ! -e "$root/touched"
+' bash "$ROOT_DIR" "$NATIVE_FIXTURE_ARCHIVE"
+
 expect_success "detached installer prompts fall back without tty errors" bash -c '
   set -Eeuo pipefail
   cd "$1"
@@ -1257,6 +1310,10 @@ expect_success "no-link reinstall restarts a previously active service" bash -c 
     cd "$1"
     source ./install.sh
     maybe_systemctl() {
+      if [[ "${1:-}" == is-enabled ]]; then
+        printf "enabled\n"
+        return 0
+      fi
       if [[ "${1:-}" == is-active ]]; then
         printf "active\n"
         return 0
@@ -1301,7 +1358,11 @@ expect_success "failed fresh install removes its link and restores an inactive s
         return 3
       fi
       if [[ "${1:-}" == stop && "${2:-}" == signal-cli ]]; then
+        test -f "$SERVICE_FILE" || return 88
         : >"$STOP_MARKER"
+      fi
+      if [[ "${1:-}" == enable ]]; then
+        : >"$INSTALL_ROOT/enabled"
       fi
       return 0
     }
@@ -1329,6 +1390,125 @@ expect_success "failed fresh install removes its link and restores an inactive s
   test ! -e "$link"
   test ! -L "$link"
   test -f "$stop_marker"
+  test ! -e "$root/enabled"
+  test ! -e "$root/etc/default/signal-cli"
+  test ! -e "$root/usr/local/sbin/signal-cli-daemon-start"
+  test ! -e "$root/etc/systemd/system/signal-cli.service"
+' bash "$ROOT_DIR" "$NATIVE_FIXTURE_ARCHIVE" "$(file_sha256 "$NATIVE_FIXTURE_ARCHIVE")"
+
+expect_success "failed and interrupted reinstalls restore runtime files before restarting the old service" bash -c '
+  set -Eeuo pipefail
+  cd "$1"
+  for failure in health term; do
+    root="$(mktemp -d)"
+    old="$root/opt/signal-cli-native-previous/signal-cli"
+    link="$root/usr/local/bin/signal-cli"
+    config="$root/etc/default/signal-cli"
+    wrapper="$root/usr/local/sbin/signal-cli-daemon-start"
+    unit="$root/etc/systemd/system/signal-cli.service"
+    mkdir -p "$(dirname "$old")" "$(dirname "$link")" "$(dirname "$config")" "$(dirname "$wrapper")" "$(dirname "$unit")"
+    cp tests/fixtures/native/signal-cli-0.0.0-Linux-native/signal-cli "$old"
+    ln -s "$old" "$link"
+    printf "SIGNAL_CLI_HTTP_BIND=\"127.0.0.1:8080\"\n" >"$config"
+    chmod 0600 "$config"
+    printf "old-wrapper\n" >"$wrapper"
+    chmod 0755 "$wrapper"
+    printf "old-unit\n" >"$unit"
+    rc=0
+    TEST_MODE=true TEST_UNAME_M=x86_64 INSTALL_ROOT="$root" FAILURE="$failure" bash -c '\''
+      source ./install.sh
+      maybe_systemctl() {
+        case "$1" in
+          is-active) echo active ;;
+          daemon-reload) cat "$SERVICE_FILE" >"$INSTALL_ROOT/loaded" ;;
+          restart)
+            if [[ "$2" == signal-cli ]]; then
+              grep -Fq "127.0.0.1:8080" "$CONFIG_FILE" &&
+                [[ "$(path_mode_bits "$CONFIG_FILE")" == 600 && -x "$WRAPPER_FILE" ]] &&
+                [[ "$(cat "$WRAPPER_FILE")" == old-wrapper && "$(cat "$INSTALL_ROOT/loaded")" == old-unit ]] &&
+                [[ "$(readlink -f "$LOCAL_BIN_DIR/signal-cli")" == "$SIGNAL_CLI_PREVIOUS_TARGET" ]] &&
+                touch "$INSTALL_ROOT/recovered"
+            fi
+            ;;
+        esac
+      }
+      health_check() {
+        grep -Fq "127.0.0.1:8099" "$CONFIG_FILE"
+        echo "$SIGNAL_CLI_RUNTIME_BACKUP_DIR" >"$INSTALL_ROOT/backup"
+        if [[ "$FAILURE" == term ]]; then
+          kill -TERM "$BASHPID"
+        fi
+        return 75
+      }
+      main --no-link --no-ufw --no-fail2ban --no-ssh-hardening --no-sysctl-hardening --no-unattended-upgrades \
+        --version 0.0.0 --artifact-file "$1" --sha256 "$2" --bind 127.0.0.1:8099
+    '\'' bash "$2" "$3" >"$root/log" 2>&1 || rc=$?
+    if [[ "$failure" == term ]]; then
+      test "$rc" -eq 143
+    else
+      test "$rc" -eq 75
+    fi
+    test -f "$root/recovered"
+    test ! -e "$(cat "$root/backup")"
+    test "$(readlink -f "$link")" = "$(readlink -f "$old")"
+  done
+' bash "$ROOT_DIR" "$NATIVE_FIXTURE_ARCHIVE" "$(file_sha256 "$NATIVE_FIXTURE_ARCHIVE")"
+
+expect_success "a failed runtime restore preserves the original in a private backup" bash -c '
+  set -Eeuo pipefail
+  cd "$1"
+  root="$(mktemp -d)"
+  INSTALL_ROOT="$root"
+  TEST_MODE=true
+  source ./install.sh
+  mkdir -p "$(dirname "$CONFIG_FILE")"
+  echo original >"$CONFIG_FILE"
+  write_runtime_config
+  backup="$SIGNAL_CLI_RUNTIME_BACKUP_DIR"
+  rm "$CONFIG_FILE"
+  ln -s "$root/unrelated" "$CONFIG_FILE"
+  if restore_previous_signal_cli_state; then
+    exit 1
+  fi
+  cleanup 2>"$root/log"
+  test -L "$CONFIG_FILE"
+  test ! -e "$root/unrelated"
+  test "$(path_mode_bits "$backup")" = 700
+  test "$(cat "$backup/signal-cli")" = original
+  grep -Fq "$backup" "$root/log"
+' bash "$ROOT_DIR"
+
+expect_success "only healthy services are enabled and partial enablement is undone" bash -c '
+  set -Eeuo pipefail
+  cd "$1"
+  root="$(mktemp -d)"
+  rc=0
+  TEST_MODE=true TEST_UNAME_M=x86_64 INSTALL_ROOT="$root" bash -c '\''
+    source ./install.sh
+    maybe_systemctl() {
+      case "$1" in
+        is-active) echo inactive; return 3 ;;
+        is-enabled) echo disabled; return 1 ;;
+        enable)
+          test -f "$INSTALL_ROOT/healthy" || return 79
+          touch "$INSTALL_ROOT/enabled"
+          return 78
+          ;;
+        disable)
+          test -f "$SERVICE_FILE" || return 80
+          rm "$INSTALL_ROOT/enabled"
+          touch "$INSTALL_ROOT/disabled"
+          ;;
+      esac
+    }
+    health_check() { touch "$INSTALL_ROOT/healthy"; }
+    main --no-link --no-ufw --no-fail2ban --no-ssh-hardening --no-sysctl-hardening --no-unattended-upgrades \
+      --version 0.0.0 --artifact-file "$1" --sha256 "$2"
+  '\'' bash "$2" "$3" >"$root/log" 2>&1 || rc=$?
+  test "$rc" -eq 78
+  test -f "$root/disabled"
+  test ! -e "$root/enabled"
+  test ! -e "$root/etc/systemd/system/signal-cli.service"
 ' bash "$ROOT_DIR" "$NATIVE_FIXTURE_ARCHIVE" "$(file_sha256 "$NATIVE_FIXTURE_ARCHIVE")"
 
 expect_success "fresh install recovery does not trust readlink -f for an absent link" bash -c '
@@ -1593,6 +1773,10 @@ expect_success "a signal during successful install cleanup never rolls back the 
       command rm "$@"
     }
     maybe_systemctl() {
+      if [[ "${1:-}" == is-enabled ]]; then
+        printf "enabled\n"
+        return 0
+      fi
       if [[ "${1:-}" == is-active ]]; then
         printf "active\n"
         return 0
@@ -1789,6 +1973,22 @@ expect_success "upgrade rollback hint identifies previous JVM version" bash -c '
 
   grep -Fq "scripts/rollback-signal-cli.sh --to-version 0.0.0 --install-mode jvm" "$output"
 ' bash "$ROOT_DIR" "$NATIVE_FIXTURE_ARCHIVE" "$(file_sha256 "$NATIVE_FIXTURE_ARCHIVE")"
+
+expect_success "same-version replacement never suggests a rollback to itself" bash -c '
+  set -Eeuo pipefail
+  cd "$1"
+  root="$(mktemp -d)"
+  export TEST_MODE=true TEST_UNAME_M=x86_64 INSTALL_ROOT="$root"
+  old="$root/opt/signal-cli-native-0.0.0/signal-cli"
+  link="$root/usr/local/bin/signal-cli"
+  mkdir -p "$(dirname "$old")" "$(dirname "$link")"
+  cp tests/fixtures/native/signal-cli-0.0.0-Linux-native/signal-cli "$old"
+  ln -s "$old" "$link"
+  scripts/upgrade-signal-cli.sh --no-restart --version 0.0.0 --artifact-file "$2" --sha256 "$3" >"$root/log"
+  test "$("$link" --version)" = "signal-cli 0.0.0 replacement"
+  grep -Fq "original verified artifact" "$root/log"
+  ! grep -Fq "scripts/rollback-signal-cli.sh" "$root/log"
+' bash "$ROOT_DIR" "$REPLACEMENT_NATIVE_FIXTURE_ARCHIVE" "$(file_sha256 "$REPLACEMENT_NATIVE_FIXTURE_ARCHIVE")"
 
 expect_success "occupied lifecycle lock blocks upgrade mutation" bash -c '
   set -Eeuo pipefail
@@ -3410,8 +3610,10 @@ expect_success "health check polls until a later attempt succeeds" bash -c '
     attempts="$(cat "$attempts_file")"
     attempts=$((attempts + 1))
     printf "%s\n" "$attempts" >"$attempts_file"
-    ((attempts >= 3))
+    ((attempts >= 3)) || return 7
+    printf 200
   }
+  maybe_systemctl() { [[ "$1" == is-active ]]; }
   journalctl() { :; }
 
   health_check >/dev/null
@@ -3431,8 +3633,9 @@ expect_success "every health request has finite connection and response timeouts
   HEALTH_CHECK_REQUEST_TIMEOUT_SECONDS=7
   curl() {
     printf "%s\n" "$@" >"$args_file"
-    return 0
+    printf 200
   }
+  maybe_systemctl() { [[ "$1" == is-active ]]; }
 
   health_check >/dev/null
   awk '\''
@@ -3450,9 +3653,11 @@ expect_success "wildcard health probes use loopback without proxies or URL globb
   TEST_MODE=false
   HEALTH_CHECK_MAX_ATTEMPTS=1
   curl() {
-    [[ "$1" == --globoff && "$2" == --noproxy && "$3" == "*" ]] || return 1
-    test "${!#}" = "$expected_url"
+    [[ "$1" == -q && "$2" == --globoff && "$3" == --noproxy && "$4" == "*" ]] || return 1
+    test "${!#}" = "$expected_url" || return 1
+    printf 200
   }
+  maybe_systemctl() { [[ "$1" == is-active ]]; }
   journalctl() { :; }
   HTTP_BIND=0.0.0.0:9090
   expected_url=http://127.0.0.1:9090/api/v1/check
@@ -3460,6 +3665,60 @@ expect_success "wildcard health probes use loopback without proxies or URL globb
   HTTP_BIND="[::]:9090"
   expected_url="http://[::1]:9090/api/v1/check"
   health_check
+' bash "$ROOT_DIR"
+
+expect_success "health requires exactly HTTP 200 and a running service" bash -c '
+  set -Eeuo pipefail
+  cd "$1"
+  source ./install.sh
+  HEALTH_CHECK_MAX_ATTEMPTS=1
+  TEST_MODE=false
+  DRY_RUN=false
+  curl() {
+    [[ "$1" == -q ]] || return 1
+    [[ " $* " == *--write-out* && " $* " == *%{http_code}* ]] || return 1
+    printf "%s" "$code"
+    return "$curl_rc"
+  }
+  maybe_systemctl() { [[ "$1" == is-active && "$2" == --quiet && "$3" == signal-cli.service && "$active" == true ]]; }
+  active=true
+  curl_rc=0
+  for code in 204 301 302 307 404 503; do
+    if health_check; then
+      exit 1
+    fi
+  done
+  code=200
+  curl_rc=7
+  if health_check; then
+    exit 1
+  fi
+  curl_rc=0
+  active=false
+  if health_check; then
+    exit 1
+  fi
+  active=true
+  health_check
+' bash "$ROOT_DIR"
+
+expect_success "health and installer errors keep service journal contents out of output" bash -c '
+  set -Eeuo pipefail
+  cd "$1"
+  root="$(mktemp -d)"
+  rc=0
+  TEST_MODE=false INSTALL_ROOT="$root" HEALTH_CHECK_MAX_ATTEMPTS=1 bash -c '\''
+    source ./install.sh
+    journalctl() { touch "$INSTALL_ROOT/journal-read"; echo PRIVATE_JOURNAL_FIXTURE; }
+    curl() { return 7; }
+    trap on_lifecycle_error ERR
+    health_check
+  '\'' >"$root/log" 2>&1 || rc=$?
+  test "$rc" -ne 0
+  grep -Fq "Health check failed" "$root/log"
+  grep -Fq "Installer failed" "$root/log"
+  test ! -e "$root/journal-read"
+  ! grep -Fq "PRIVATE_JOURNAL_FIXTURE" "$root/log"
 ' bash "$ROOT_DIR"
 
 expect_failure "health check fails when daemon is unreachable" bash -c '
@@ -3956,6 +4215,40 @@ expect_success "SSH hardening reload failure restores prior file state" bash -c 
       test ! -L "$config"
     fi
   done
+' bash "$ROOT_DIR"
+
+expect_success "effective SSH auth checks accept safe values and reject earlier conflicting settings" bash -c '
+  set -Eeuo pipefail
+  cd "$1"
+  root="$(mktemp -d)"
+  config="$root/etc/ssh/sshd_config.d/99-signal-cli-hardening.conf"
+  mkdir -p "$(dirname "$config")"
+  echo previous >"$config"
+  rc=0
+  TEST_MODE=false INSTALL_ROOT="$root" bash -c '\''
+    source ./install.sh
+    SSH_HARDENING=true
+    chown() { :; }
+    maybe_systemctl() { touch "$INSTALL_ROOT/reloaded"; }
+    sshd() {
+      if [[ "$1" == -t ]]; then
+        return 0
+      fi
+      [[ "$1" == -T ]] || return 1
+      echo "pubkeyauthentication yes"
+      echo "PasswordAuthentication $password"
+      echo "kbdinteractiveauthentication no"
+      echo "permitrootlogin without-password"
+    }
+    password=no
+    validate_effective_ssh_authentication
+    password=yes
+    configure_ssh_hardening
+  '\'' >"$root/log" 2>&1 || rc=$?
+  test "$rc" -ne 0
+  grep -Fq "effective SSH authentication policy" "$root/log"
+  test ! -e "$root/reloaded"
+  test "$(cat "$config")" = previous
 ' bash "$ROOT_DIR"
 
 expect_success "SSH config validation failure restores the previous hardening file" bash -c '

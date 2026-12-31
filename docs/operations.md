@@ -32,6 +32,8 @@ Dry-run mode prints the selected install mode, package plan, files to write, bin
 
 ## Artifact Verification
 
+Missing verification inputs stop an install or upgrade before package or network operations. A default `--dry-run` still works without a checksum. The installer may bootstrap curl, CA certificates and util-linux before verifying the artifact. It verifies the artifact before installing the remaining packages or running a requested `--apt-upgrade`.
+
 Use `--sha256` when you already have the expected release artifact digest:
 
 ```bash
@@ -75,13 +77,19 @@ The generated daemon wrapper uses `--no-receive-stdout` to keep received message
 
 To apply these wrapper changes to an existing installation, rerun `install.sh` with `--no-link`, the same account, bind address, and hardening options, and a pinned version with its matching checksum. The binary-only upgrade script does not rewrite the wrapper.
 
+## Install Recovery
+
+The installer keeps private copies of the runtime configuration, wrapper and unit until it commits the installation. On failure or a handled interruption it restores those files and the previous binary link, reloads systemd if the unit changed, and attempts to return the service to its previous running state. It removes newly created service files if none existed before. If restoration fails, check the reported recovery directory and protect its contents.
+
+The installer enables the service at boot only after the health check succeeds. A failed install does not undo package changes, host hardening already applied, service user creation or linked-device changes. Back up existing device state before relinking.
+
 ## Health Check
 
 ```bash
 curl -i http://127.0.0.1:8080/api/v1/check
 ```
 
-Automated health checks bypass HTTP proxies and probe loopback when the configured listener uses `0.0.0.0` or `[::]`.
+Automated health checks require HTTP 200 and an active `signal-cli.service`. They ignore curl configuration files, bypass proxies, reject redirects and probe loopback when the configured listener uses `0.0.0.0` or `[::]`. The installer leaves journal output out of its diagnostics. Review service logs privately, especially on hosts with older installations.
 
 If the check fails:
 
@@ -101,6 +109,7 @@ sudo systemctl restart signal-cli
 Upgrade only changes the installed binary and symlink. It does not relink the Signal device or remove `/var/lib/signal-cli`.
 The upgrade script is non-interactive apart from sudo/root escalation. It does not ask for the Signal account number, does not relink a device, and does not modify `/var/lib/signal-cli`.
 Replacement artifacts are staged and validated under `/opt` before activation. If restart or health checking fails after activation, the script restores the previous binary and restarts the service; if automatic recovery cannot complete, it preserves the recovery files and prints their location.
+When replacing a build with the same version and installation mode, keep the original artifact and checksum. After a successful replacement, reinstall that artifact to recover the earlier build. Both builds use the same path, so a version rollback cannot distinguish them.
 For safe rollback, `/usr/local/bin/signal-cli` must be the installer-managed symlink. Install and upgrade refuse to overwrite a regular file at that path; move a manually installed executable aside before continuing.
 Install, upgrade, rollback, and uninstall operations are serialized with a root-owned lifecycle lock under `/run`. A concurrent lifecycle command exits without changing the active installation.
 

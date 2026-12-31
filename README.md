@@ -59,6 +59,8 @@ The daemon binds to localhost by default:
 curl -i http://127.0.0.1:8080/api/v1/check
 ```
 
+The installer checks verification options before installing packages. It starts the service and requires HTTP 200 from the health endpoint and an active systemd unit before enabling it at boot. If the install fails, it attempts to restore the previous executable link, runtime configuration, wrapper, unit file and service state. See [recovery details](docs/operations.md#install-recovery).
+
 ## Common Options
 
 ```text
@@ -156,7 +158,7 @@ The generated daemon wrapper and initial receive pass suppress received-message 
 - Keep the default localhost bind unless you have a separate authenticated transport such as a VPN, SSH tunnel, or private reverse proxy.
 - Do not expose the signal-cli JSON-RPC port directly to the public internet.
 - Read `install.sh` before running it as root.
-- Use `--ssh-hardening` only after confirming you have working SSH key access.
+- Use `--ssh-hardening` only after confirming you have working SSH key access. The installer checks the effective global authentication settings with `sshd -T` before reload. Review any connection-specific `Match` rules separately.
 - Store VPS credentials, Signal account access, and any downstream automation secrets outside this repo.
 
 More detail:

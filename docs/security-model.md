@@ -33,14 +33,14 @@ This installer is intentionally small, but it performs privileged actions. Revie
 
 - Default bind is `127.0.0.1:8080`.
 - Non-localhost bind addresses are rejected unless `--allow-public-bind` is set.
-- Unverified release artifact installation requires `--verify none --allow-unverified-download`.
+- Unverified release artifact installation requires `--allow-unverified-download`. In `auto` mode this permits missing checksum material. Explicit `--verify sha256` always requires a digest or checksum URL.
 - The service runs as an unprivileged `signal-cli` system user.
 - signal-cli data is stored under a `0700` data directory.
-- The daemon disables received-message stdout, and the initial receive pass discards stdout while preserving stderr diagnostics.
+- The daemon disables received-message stdout, and the initial receive pass discards stdout while preserving stderr diagnostics. Installer failures never copy journal entries into the output.
 - The systemd unit uses strict filesystem protection, no new privileges, no capabilities, private temporary storage, and a reduced syscall/address-family surface.
 - UFW denies inbound traffic by default while preserving detected SSH ports.
 - fail2ban is configured for SSH.
-- Optional SSH hardening disables password and keyboard-interactive authentication.
+- Optional SSH hardening checks the global password, keyboard-interactive, public-key and root login settings with `sshd -T`. If an earlier directive prevents the requested authentication policy, the installer restores its previous drop-in before reload. Administrators must review any connection-specific `Match` rules.
 - QR-code PNG output is written to a private temporary directory instead of a predictable shared `/tmp` path.
 
 ## Operational Requirements

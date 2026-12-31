@@ -27,12 +27,12 @@ parse_rollback_args() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --to-version)
-        [[ $# -ge 2 ]] || die "--to-version requires a value"
+        require_option_value "$@"
         ROLLBACK_VERSION="$2"
         shift 2
         ;;
       --install-mode)
-        [[ $# -ge 2 ]] || die "--install-mode requires native or jvm"
+        require_option_value "$@"
         INSTALL_MODE="$2"
         shift 2
         ;;
@@ -105,6 +105,7 @@ EOF
 }
 
 main_rollback() {
+  SIGNAL_CLI_TRANSACTION_PID="$BASHPID"
   trap on_lifecycle_error ERR
   trap 'on_lifecycle_signal HUP' HUP
   trap 'on_lifecycle_signal INT' INT

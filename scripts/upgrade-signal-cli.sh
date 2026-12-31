@@ -69,6 +69,10 @@ print_upgrade_rollback_hint() {
   local managed_opt_dir previous_dir previous_mode previous_target previous_version
 
   previous_target="${1:-$SIGNAL_CLI_PREVIOUS_TARGET}"
+  if [[ -n "$previous_target" && "$previous_target" == "${2:-}" ]]; then
+    printf 'Same-version replacement. To recover the previous build, reinstall its original verified artifact.\n'
+    return 0
+  fi
 
   managed_opt_dir="$(readlink -f "$OPT_DIR" 2>/dev/null || true)"
   [[ -n "$managed_opt_dir" ]] || managed_opt_dir="$OPT_DIR"
@@ -108,6 +112,7 @@ validate_upgrade_inputs() {
 }
 
 main_upgrade() {
+  SIGNAL_CLI_TRANSACTION_PID="$BASHPID"
   trap on_lifecycle_error ERR
   trap 'on_lifecycle_signal HUP' HUP
   trap 'on_lifecycle_signal INT' INT
@@ -185,7 +190,7 @@ Upgrade complete.
 Previous binary: ${previous_target_for_summary:-unknown}
 New binary:      ${new_target:-unknown}
 EOF
-  print_upgrade_rollback_hint "$previous_target_for_summary"
+  print_upgrade_rollback_hint "$previous_target_for_summary" "$new_target"
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
